@@ -1,0 +1,483 @@
+// tests/final/test_final.cpp — YOUR TEST SUITE (spec §8).
+//
+// You need at least 20 tests. The 8 examples below are given and count:
+//   Memory  (4): heap, lru, bst, ctx
+//   Policy  (2): pol x2
+//   Skills  (2): graph, index
+// Write at least 12 more of your own, covering the list in spec §8.
+// Name tests <area>_<what> with the areas heap, lru, bst, ctx, pol, graph,
+// index, so the summary groups them.
+//
+//   ./build/test_final              run everything
+//   ./build/test_final lru_         only tests whose names start with lru_
+//   ./build/test_final =lru_evicts_least_recently_used    one test, exactly
+//   ./build/test_final --list       list test names
+//
+// If a sanitizer error (ASan/UBSan) aborts the run, the tests after it do
+// not run: rerun the failing test alone with =its_name and read the FIRST
+// stack frame that is in your own file.
+//
+// CHECK_EQ(a, b) prints both values when it fails (vectors too), so prefer
+// it over CHECK(a == b).
+//
+// Helpers you can use (tests/test_helpers.h): TempDir, write_text,
+// write_skill, FixedPolicy, ScriptedConfirmer, LinesInput, StringOutput,
+// parse_ok, args1. ManualClock is in policy/policy.h.
+
+#include "../mini_test.h"
+#include "../test_helpers.h"
+
+#include "memory/context_builder.h"
+#include "memory/memory_index.h"
+#include "memory/memory_store.h"
+#include "policy/policies.h"
+#include "policy/policy_chain.h"
+#include "skills/dep_graph.h"
+#include "skills/skill_catalog.h"
+#include "skills/skill_index.h"
+#include "util/lru_cache.h"
+#include "util/min_heap.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+#include <algorithm>
+#include <chrono>
+#include <random>
+#include <stdexcept>
+#include <iostream>
+
+// =========================================================================
+// Memory — 4 examples
+// =========================================================================
+
+// Example 1 (heap): items come back smallest first, duplicates included.
+TEST(heap_pops_in_order) {
+    MinHeap<int> h;
+    for (int x : {5, 1, 4, 1, 3}) h.push(x);
+    CHECK_EQ(h.size(), std::size_t{5});
+    CHECK_EQ(h.top(), 1);
+    std::vector<int> got;
+    while (!h.empty()) got.push_back(h.pop());
+    CHECK_EQ(got, (std::vector<int>{1, 1, 3, 4, 5}));
+}
+
+// Example 2 (lru): the least recently USED entry is evicted, and get()
+// counts as a use.
+TEST(lru_evicts_least_recently_used) {
+    LruCache<std::string, int> c(2);
+    c.put("a", 1);
+    c.put("b", 2);
+    REQUIRE(c.get("a") != nullptr);   // "a" is now the most recent
+    c.put("c", 3);                    // full: "b" must go
+    CHECK(c.contains("a"));
+    CHECK(!c.contains("b"));
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"c", "a"}));
+    CHECK_EQ(c.stats().evictions, std::size_t{1});
+}
+
+// Example 3 (bst): removing a node with two children keeps the tree sorted,
+// keeps every other record, and lowers size() by exactly one.
+TEST(bst_remove_two_children) {
+    MemoryIndex t;
+    for (std::uint64_t id : {50, 30, 70, 60, 80}) REQUIRE(t.insert(MemoryRecord{id, "m" + std::to_string(id)}));
+    REQUIRE(t.remove(70));
+    std::vector<std::uint64_t> ids;
+    t.for_each_in_order([&](const MemoryRecord& r) { ids.push_back(r.id); });
+    CHECK_EQ(ids, (std::vector<std::uint64_t>{30, 50, 60, 80}));
+    CHECK(t.find(70) == nullptr);
+    REQUIRE(t.find(80) != nullptr);
+    CHECK_EQ(t.find(80)->text, std::string("m80"));
+    CHECK_EQ(t.size(), std::size_t{4});
+}
+
+// Example 4 (ctx): the worked example in spec §4.4.
+TEST(ctx_spec_example) {
+    std::vector<ContextItem> items{
+        {Role::System, 10, false},     // 0  protected
+        {Role::User, 10, false},       // 1
+        {Role::Assistant, 10, false},  // 2  dropped 3rd (oldest assistant)
+        {Role::Tool, 10, false},       // 3  dropped 1st
+        {Role::Assistant, 10, false},  // 4
+        {Role::Tool, 10, false},       // 5  dropped 2nd
+        {Role::User, 10, false},       // 6  recent: protected
+        {Role::Assistant, 10, false}}; // 7  recent: protected
+    ContextPlan p = select_context(items, 50, 2);
+    CHECK_EQ(p.keep, (std::vector<std::size_t>{0, 1, 4, 6, 7}));
+    CHECK_EQ(p.total_tokens, std::size_t{50});
+    CHECK(!p.over_budget);
+}
+
+// =========================================================================
+// Policy — 2 examples
+// =========================================================================
+
+// Example 5 (pol): the sliding window. A request exactly `window` seconds
+// after an allowed one no longer counts it.
+TEST(pol_rate_limit_window_boundary) {
+    ManualClock clock(100);
+    RateLimitPolicy p(2, 10.0, clock);   // at most 2 per 10 s
+    CommandRequest req;
+    req.program = "ls";
+    CHECK(p.evaluate(req).kind == Decision::Kind::Allow);   // t = 100
+    clock.advance(1);
+    CHECK(p.evaluate(req).kind == Decision::Kind::Allow);   // t = 101
+    clock.advance(1);
+    CHECK(p.evaluate(req).kind == Decision::Kind::Deny);    // t = 102: two in the window
+    clock.advance(8);
+    CHECK(p.evaluate(req).kind == Decision::Kind::Allow);   // t = 110: 100 has left (110 - 100 = 10)
+    CHECK(p.tracked() <= 2u);
+}
+
+// Example 6 (pol): first Deny wins and later policies are not asked; with no
+// Deny, the FIRST Ask is returned unchanged.
+TEST(pol_chain_first_deny_stops_first_ask_wins) {
+    auto ask1 = std::make_unique<FixedPolicy>(Decision::Kind::Ask, "ask1");
+    auto ask2 = std::make_unique<FixedPolicy>(Decision::Kind::Ask, "ask2");
+    PolicyChain chain;
+    REQUIRE(chain.add(std::make_unique<FixedPolicy>(Decision::Kind::Allow, "ok")));
+    REQUIRE(chain.add(std::move(ask1)));
+    REQUIRE(chain.add(std::move(ask2)));
+    CommandRequest req;
+    req.program = "git";
+    Decision d = chain.evaluate(req);
+    CHECK(d.kind == Decision::Kind::Ask);
+    CHECK_EQ(d.policy, std::string("ask1"));
+
+    auto deny = std::make_unique<FixedPolicy>(Decision::Kind::Deny, "no");
+    auto after = std::make_unique<FixedPolicy>(Decision::Kind::Allow, "after");
+    FixedPolicy* after_ptr = after.get();   // still valid: the chain owns it now
+    REQUIRE(chain.add(std::move(deny)));
+    REQUIRE(chain.add(std::move(after)));
+    d = chain.evaluate(req);
+    CHECK(d.kind == Decision::Kind::Deny);
+    CHECK_EQ(d.policy, std::string("no"));
+    CHECK_EQ(after_ptr->calls, 0);     // never evaluated: the chain stopped at the Deny
+}
+
+// =========================================================================
+// Skills — 2 examples
+// =========================================================================
+
+// Example 7 (graph): post-order load order, and a cycle message that lists
+// only the nodes still on the DFS path (b is already finished).
+TEST(graph_order_and_cycle_message) {
+    DepGraph g;
+    for (const char* n : {"a", "b", "c", "d"}) g.add_node(n);
+    g.add_edge("a", "b");   // a requires b
+    g.add_edge("a", "c");
+    g.add_edge("b", "d");
+    g.add_edge("c", "d");   // diamond: d is reached twice, but it is not a cycle
+    std::vector<std::string> order;
+    std::string error;
+    REQUIRE(g.order_from("a", &order, &error));
+    CHECK_EQ(order, (std::vector<std::string>{"d", "b", "c", "a"}));
+
+    g.add_edge("c", "a");   // now a -> c -> a is a cycle
+    CHECK(!g.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("cycle: a -> c -> a"));
+}
+
+// Example 8 (index): rank by number of distinct query words; ties go to the
+// smaller doc id.
+TEST(index_ranking_and_ties) {
+    SkillIndex ix;
+    ix.add(0, "format numbers");
+    ix.add(1, "csv report with table and numbers");
+    ix.add(2, "table format");
+    ix.add(3, "unrelated");
+    CHECK_EQ(ix.search("csv table numbers", 10), (std::vector<std::size_t>{1, 0, 2}));
+    CHECK_EQ(ix.search("format table", 1), (std::vector<std::size_t>{2}));
+    REQUIRE(ix.postings("numbers") != nullptr);
+    CHECK_EQ(*ix.postings("numbers"), (std::vector<std::size_t>{0, 1}));
+}
+
+// =========================================================================
+// Your tests (at least 12 more). Spec §8 lists what they must cover.
+// =========================================================================
+
+// !!! MOSTLY WRITTEN BY GPT-6 LUNA, WITH MY GUIDANCE AND VERIFICATION:
+
+// Heap
+
+TEST(heap_empty_operations_throw) {
+    MinHeap<int> h;
+    bool top_threw = false;
+    bool pop_threw = false;
+
+    try { (void)h.top(); } catch (const std::exception&) { top_threw = true; }
+    try { (void)h.pop(); } catch (const std::exception&) { pop_threw = true; }
+
+    CHECK(top_threw);
+    CHECK(pop_threw);
+}
+
+TEST(heap_top_k_matches_sort_and_benchmarks) {
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<int> dist(-100000, 100000);
+    std::vector<int> values(100000);
+    for (auto& value : values) value = dist(rng);
+
+    const auto larger_is_better = [](int a, int b) { return a < b; };
+
+    CHECK_EQ(top_k(values, 0, larger_is_better), (std::vector<int>{}));
+
+    auto all = top_k(values, values.size() + 1, larger_is_better);
+    auto sorted = values;
+    std::sort(sorted.begin(), sorted.end(), std::greater<int>{});
+    CHECK_EQ(all, sorted);
+
+    auto expected = sorted;
+    expected.resize(10);
+    CHECK_EQ(top_k(values, 10, larger_is_better), expected);
+
+    const auto heap_start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 5; ++i) (void)top_k(values, 10, larger_is_better);
+    const auto heap_end = std::chrono::steady_clock::now();
+
+    const auto sort_start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 5; ++i) {
+        auto copy = values;
+        std::sort(copy.begin(), copy.end(), std::greater<int>{});
+    }
+    const auto sort_end = std::chrono::steady_clock::now();
+
+    const auto heap_us =
+        std::chrono::duration<double, std::micro>(heap_end - heap_start).count() / 5;
+    const auto sort_us =
+        std::chrono::duration<double, std::micro>(sort_end - sort_start).count() / 5;
+
+    std::cout << "top_k k=10 average: " << heap_us << " us\n"
+              << "std::sort average: " << sort_us << " us\n";
+}
+
+
+// LRU
+
+TEST(lru_update_capacity_and_stats) {
+    LruCache<std::string, int> c(1);
+    c.put("a", 1);
+    c.put("a", 2);  // Update, not an eviction.
+    CHECK_EQ(*c.get("a"), 2);
+    CHECK_EQ(c.stats().evictions, std::size_t{0});
+
+    c.put("b", 3);
+    CHECK(!c.contains("a"));
+    CHECK(c.contains("b"));
+    CHECK_EQ(c.stats().evictions, std::size_t{1});
+    CHECK_EQ(c.stats().hits, std::size_t{1});
+    CHECK_EQ(c.stats().misses, std::size_t{0});
+
+    LruCache<std::string, int> zero(0);
+    zero.put("x", 4);
+    CHECK(!zero.contains("x"));
+}
+
+TEST(lru_erase_head_middle_tail_and_capacity_one) {
+    LruCache<std::string, int> c(4);
+    c.put("a", 1);
+    c.put("b", 2);
+    c.put("c", 3);
+    c.put("d", 4);  // MRU order: d,c,b,a
+
+    CHECK(c.erase("d"));  // Head.
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"c", "b", "a"}));
+    CHECK(c.erase("b"));  // Middle.
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"c", "a"}));
+    CHECK(c.erase("a"));  // Tail.
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"c"}));
+
+    LruCache<std::string, int> one(1);
+    one.put("x", 1);
+    one.put("y", 2);
+    CHECK(!one.contains("x"));
+    CHECK_EQ(one.keys_mru_to_lru(), (std::vector<std::string>{"y"}));
+}
+
+
+// BST
+
+TEST(bst_remove_leaf_one_child_and_root) {
+    MemoryIndex leaf;
+    for (auto id : {2u, 1u, 3u}) REQUIRE(leaf.insert(MemoryRecord{id, "x"}));
+    CHECK(leaf.remove(1));  // Leaf.
+    CHECK(leaf.find(1) == nullptr);
+
+    MemoryIndex child;
+    for (auto id : {2u, 1u, 3u}) REQUIRE(child.insert(MemoryRecord{id, "x"}));
+    CHECK(child.remove(1));
+    CHECK(child.remove(2));  // Root with one child.
+    REQUIRE(child.find(3) != nullptr);
+
+    MemoryIndex root;
+    for (auto id : {2u, 1u, 3u}) REQUIRE(root.insert(MemoryRecord{id, "x"}));
+    CHECK(root.remove(2));  // Root with two children.
+    std::vector<std::uint64_t> ids;
+    root.for_each_in_order([&](const MemoryRecord& r) { ids.push_back(r.id); });
+    CHECK_EQ(ids, (std::vector<std::uint64_t>{1, 3}));
+}
+
+TEST(bst_duplicate_height_and_insertion_order_benchmark) {
+    MemoryIndex duplicate;
+    REQUIRE(duplicate.insert(MemoryRecord{2, "two"}));
+    CHECK(!duplicate.insert(MemoryRecord{2, "duplicate"}));
+
+    MemoryIndex hand;
+    for (auto id : {4u, 2u, 6u, 1u, 3u, 5u, 7u})
+        REQUIRE(hand.insert(MemoryRecord{id, "x"}));
+    CHECK_EQ(hand.height(), std::size_t{3});
+
+    MemoryIndex sorted;
+    for (std::uint64_t id = 1; id <= 1000; ++id)
+        REQUIRE(sorted.insert(MemoryRecord{id, "x"}));
+    std::cout << "BST height, sorted 1..1000: " << sorted.height() << '\n';
+
+    std::vector<std::uint64_t> ids(1000);
+    for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = i + 1;
+    std::mt19937 rng(42);
+    std::shuffle(ids.begin(), ids.end(), rng);
+
+    MemoryIndex shuffled;
+    for (auto id : ids) REQUIRE(shuffled.insert(MemoryRecord{id, "x"}));
+    std::cout << "BST height, shuffled 1..1000: " << shuffled.height() << '\n';
+}
+
+
+// Context
+
+TEST(ctx_protected_items_survive) {
+    std::vector<ContextItem> items{
+        {Role::System, 10, false},
+        {Role::User, 10, true},       // Pinned.
+        {Role::Assistant, 10, false},
+        {Role::User, 10, false},
+        {Role::Assistant, 10, false},
+    };
+    const auto plan = select_context(items, 30, 1);
+    CHECK(std::find(plan.keep.begin(), plan.keep.end(), 0) != plan.keep.end());
+    CHECK(std::find(plan.keep.begin(), plan.keep.end(), 1) != plan.keep.end());
+    CHECK(std::find(plan.keep.begin(), plan.keep.end(), 4) != plan.keep.end());
+}
+
+TEST(ctx_over_budget_when_protected_items_exceed_limit) {
+    std::vector<ContextItem> items{
+        {Role::System, 10, false},
+        {Role::User, 10, true},
+        {Role::Assistant, 10, false},
+    };
+    const auto plan = select_context(items, 5, 0);
+    CHECK(plan.over_budget);
+    CHECK_EQ(plan.total_tokens, std::size_t{20});
+}
+
+
+// Policies
+
+TEST(pol_allowlist_and_argument_pattern) {
+    AllowlistPolicy allow({"ls", "git"});
+    CommandRequest req;
+    req.program = "ls";
+    CHECK(allow.evaluate(req).kind == Decision::Kind::Allow);
+    req.program = "unknown";
+    CHECK(allow.evaluate(req).kind == Decision::Kind::Deny);
+
+    ArgumentPatternPolicy patterns({"--danger"});
+    req.program = "tool";
+    req.args = {"--danger"};
+    CHECK(patterns.evaluate(req).kind == Decision::Kind::Deny);
+    req.args = {"--safe"};
+    CHECK(patterns.evaluate(req).kind == Decision::Kind::Allow);
+}
+
+TEST(pol_confirm_rate_limit_and_nested_chain) {
+    ConfirmPolicy confirm({"rm"});
+    CommandRequest req;
+    req.program = "rm";
+    CHECK(confirm.evaluate(req).kind == Decision::Kind::Ask);
+    req.program = "ls";
+    CHECK(confirm.evaluate(req).kind == Decision::Kind::Allow);
+
+    ManualClock clock(0);
+    RateLimitPolicy rate(1, 10.0, clock);
+    CHECK(rate.evaluate(req).kind == Decision::Kind::Allow);
+    CHECK(rate.evaluate(req).kind == Decision::Kind::Deny);
+    clock.advance(10);
+    CHECK(rate.evaluate(req).kind == Decision::Kind::Allow);
+
+    auto nested = std::make_unique<PolicyChain>();
+    REQUIRE(nested->add(std::make_unique<FixedPolicy>(Decision::Kind::Ask, "nested")));
+    PolicyChain outer;
+    REQUIRE(outer.add(std::move(nested)));
+    CHECK(outer.evaluate(req).kind == Decision::Kind::Ask);
+}
+
+
+// Graph
+
+TEST(graph_chain_and_diamond_visit_each_skill_once) {
+    DepGraph g;
+    for (const char* name : {"a", "b", "c", "d"}) g.add_node(name);
+    g.add_edge("a", "b");
+    g.add_edge("b", "c");
+
+    std::vector<std::string> order;
+    std::string error;
+    REQUIRE(g.order_from("a", &order, &error));
+    CHECK_EQ(order, (std::vector<std::string>{"c", "b", "a"}));
+
+    g.add_edge("a", "d");
+    g.add_edge("d", "c");
+    REQUIRE(g.order_from("a", &order, &error));
+    CHECK_EQ(std::count(order.begin(), order.end(), "c"), 1);
+    CHECK_EQ(order.size(), std::size_t{4});
+}
+
+TEST(graph_self_loop_three_node_cycle_missing_and_dependents) {
+    DepGraph g;
+    for (const char* name : {"a", "b", "c", "x"}) g.add_node(name);
+
+    g.add_edge("a", "a");
+    std::vector<std::string> order;
+    std::string error;
+    CHECK(!g.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("cycle: a -> a"));
+
+    DepGraph cycle;
+    for (const char* name : {"a", "b", "c"}) cycle.add_node(name);
+    cycle.add_edge("a", "b");
+    cycle.add_edge("b", "c");
+    cycle.add_edge("c", "a");
+    CHECK(!cycle.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("cycle: a -> b -> c -> a"));
+
+    DepGraph missing;
+    missing.add_node("a");
+    missing.add_edge("a", "missing");
+    CHECK(!missing.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("missing: missing (required by a)"));
+
+    DepGraph deps;
+    for (const char* name : {"base", "z", "a"}) deps.add_node(name);
+    deps.add_edge("z", "base");
+    deps.add_edge("a", "base");
+    CHECK_EQ(deps.dependents("base"), (std::vector<std::string>{"a", "z"}));
+}
+
+
+// Skill index
+
+TEST(index_postings_once_per_document_and_tie_break) {
+    SkillIndex ix;
+    ix.add(9, "alpha alpha beta");
+    ix.add(2, "alpha beta");
+    ix.add(5, "alpha");
+
+    REQUIRE(ix.postings("alpha") != nullptr);
+    CHECK_EQ(*ix.postings("alpha"), (std::vector<std::size_t>{9, 2, 5}));
+    CHECK_EQ(ix.search("alpha alpha beta", 10),
+             (std::vector<std::size_t>{2, 9, 5}));
+}
+
+int main(int argc, char** argv) { return mt::run_all(argc, argv); }
